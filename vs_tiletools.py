@@ -1327,15 +1327,27 @@ def insert_overlaps(clip: vs.VideoNode, length: int = 20, overlap: int = 5, padd
     if length < 1:
         raise ValueError("vs_tiletools.insert_overlaps: Chunk/temporal window length must be at least 1.")
     if clip.num_frames < length:
-        raise ValueError(f"vs_tiletools.insert_overlaps: Chunk/temporal window length must be shorter than clip length.")
-    if overlap < 0 or overlap >= length:
-        raise ValueError("vs_tiletools.insert_overlaps: Overlap can not be negative or larger than length.")
+        raise ValueError("vs_tiletools.insert_overlaps: Chunk/temporal window length must be shorter than clip length.")
+    if overlap < 0 or overlap * 2 > length:
+        raise ValueError("vs_tiletools.insert_overlaps: Overlap can not be negative or larger than half the window length.")
 
     num_frames  = clip.num_frames
     stride      = length - overlap
 
-    window_list = []
-    start_frame = 0
+    # assemble complete windows with a repeating overlap prefix
+    full_windows = (num_frames - length) // stride + 1
+    if overlap and full_windows > 1:
+        # two strides also cover a one-frame stride, selectevery needs cycle of at least two
+        offsets  = list(range(overlap)) + list(range(stride))
+        offsets += [offset + stride for offset in offsets]
+        repeated = core.std.SelectEvery(clip, cycle=2 * stride, offsets=offsets, modify_duration=False)
+        complete = core.std.Trim(repeated, first=overlap, length=full_windows * length)
+    else:
+        complete = clip[:full_windows * length]
+
+    # padding for the remaining short window
+    window_list = [complete]
+    start_frame = full_windows * stride
     while start_frame < num_frames:
         end_frame   = min(num_frames - 1, start_frame + length - 1)
         window_clip = core.std.Trim(clip, first=start_frame, last=end_frame)
@@ -1423,11 +1435,6 @@ def trim_overlaps(clip: vs.VideoNode, fade: bool = False, full_length: int | Non
         window_length   = int(window_length)
         overlap         = int(overlap)
 
-        if window_length < 1:
-            raise ValueError("vs_tiletools.trim_overlaps: Window length must be at least 1.")
-        if overlap < 0 or overlap >= window_length:
-            raise ValueError("vs_tiletools.trim_overlaps: Overlap can not be negative and must be smaller than window length.")
-
     else:
         # get stored window props
         f0 = clip.get_frame(0)
@@ -1441,27 +1448,42 @@ def trim_overlaps(clip: vs.VideoNode, fade: bool = False, full_length: int | Non
         window_length   = int(cfg["window_length"])
         overlap         = int(cfg["overlap"])
 
-    # split the concatenated clip back into windows
-    num_frames  = clip.num_frames
-    num_windows = (num_frames + window_length - 1) // window_length
-    window_list: list[vs.VideoNode] = []
-    for i in range(num_windows):
-        start = i * window_length
-        end   = min((i + 1) * window_length, num_frames)
-        window_list.append(clip[start:end])
+    if window_length < 1:
+        raise ValueError("vs_tiletools.trim_overlaps: Window length must be at least 1.")
+    if overlap < 0 or overlap * 2 > window_length:
+        raise ValueError("vs_tiletools.trim_overlaps: Overlap can not be negative or larger than half the window length.")
 
-    # remove overlap and reassemble with optional crossfade
-    reassembled = window_list[0]
-    for next_window in window_list[1:]:
-        if fade and overlap > 0:
-            crossfade_length = min(overlap, reassembled.num_frames, next_window.num_frames)
-            if crossfade_length > 0:
-                reassembled = crossfade(reassembled, next_window, crossfade_length)
-            else:
-                reassembled = core.std.Splice([reassembled, next_window])
-        else:
-            drop = min(overlap, next_window.num_frames)
-            reassembled = core.std.Splice([reassembled, next_window[drop:]])
+    num_frames = clip.num_frames
+
+    # keep the first window, then skip the overlap in every following window
+    if not fade or overlap == 0:
+        reassembled = clip
+        if overlap and num_frames > window_length:
+            reassembled = clip[:window_length]
+            if num_frames > window_length + overlap:
+                rest = core.std.SelectEvery(clip[window_length:], cycle=window_length, offsets=list(range(overlap, window_length)), modify_duration=False)
+                reassembled = core.std.Splice([reassembled, rest])
+
+    # blend independent seams and splice once
+    else:
+        # split the concatenated clip back into windows
+        num_windows = (num_frames + window_length - 1) // window_length
+        window_list: list[vs.VideoNode] = []
+        for i in range(num_windows):
+            start = i * window_length
+            end   = min((i + 1) * window_length, num_frames)
+            window_list.append(clip[start:end])
+
+        pieces = [window_list[0]]
+        for next_window in window_list[1:]:
+            previous_window  = pieces.pop()
+            crossfade_length = min(overlap, previous_window.num_frames, next_window.num_frames)
+            if previous_window.num_frames > crossfade_length:
+                pieces.append(previous_window[:-crossfade_length])
+            pieces.append(crossfade(previous_window[-crossfade_length:], next_window[:crossfade_length], crossfade_length))
+            if next_window.num_frames > crossfade_length:
+                pieces.append(next_window[crossfade_length:])
+        reassembled = pieces[0] if len(pieces) == 1 else core.std.Splice(pieces)
 
     # trim to original length
     final_length = min(original_length, reassembled.num_frames)
