@@ -1288,32 +1288,13 @@ def crossfade(clipa: vs.VideoNode, clipb: vs.VideoNode, length: int = 10) -> vs.
     if length <= 0:
         return core.std.Splice([clipa, clipb])
 
-
     a_tail = clipa[-length:]
     b_head = clipb[:length]
 
-    clip_format = clipa.format
-    fade_levels = []
-    
-    # get correct gray format to match clip
-    mask_format = core.query_video_format(vs.GRAY, clip_format.sample_type, clip_format.bits_per_sample, 0, 0)
+    # calculate weights before multiplying pixels to avoid overflow on large float values
+    fade = core.akarin.Expr([a_tail, b_head], f"N 1 + {length + 1} / w! x 1 w@ - * y w@ * +")
 
-    # generate 1 frame long clips with increasing brightness
-    if clipa.format.sample_type == vs.INTEGER:
-        peak = (1 << clipa.format.bits_per_sample) - 1
-        for n in range(length):
-            v = int(round(peak * (n + 1) / (length + 1)))
-            fade_levels.append(core.std.BlankClip(clip=a_tail, format=mask_format.id, length=1, color=[v], keep=True))
-    else:  # float
-        for n in range(length):
-            w = (n + 1) / (length + 1)
-            fade_levels.append(core.std.BlankClip(clip=a_tail, format=mask_format.id, length=1, color=[w], keep=True))
-
-    # splice all levels together to get fade mask clip
-    mask = core.std.Splice(fade_levels)
-
-    # blend and reassemble
-    fade = _maskedmerge(a_tail, b_head, mask)
+    # reassemble
     parts = []
     if clipa.num_frames > length:
         parts.append(clipa[:-length])
