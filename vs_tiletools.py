@@ -854,8 +854,8 @@ def tile(clip: vs.VideoNode, width: int = 256, height: int = 256, overlap: int |
         overlap_width = overlap_height = int(overlap)
     if overlap_width < 0 or overlap_height < 0:
         raise ValueError("vs_tiletools.tile: Overlap can not be negative.")
-    if overlap_width >= width or overlap_height >= height:
-        raise ValueError("vs_tiletools.tile: Overlap must be smaller than tile size.")
+    if overlap_width * 2 > width or overlap_height * 2 > height:
+        raise ValueError("vs_tiletools.tile: Overlap can not be larger than half the tile size.")
 
     clip_format = clip.format
     orig_width  = clip.width
@@ -978,8 +978,8 @@ def untile(clip: vs.VideoNode, fade: bool = False, full_width: int | None = None
             overlap_width = overlap_height = int(overlap)
         if overlap_width < 0 or overlap_height < 0:
             raise ValueError("vs_tiletools.untile: Overlap cannot be negative.")
-        if overlap_width >= tile_width or overlap_height >= tile_height:
-            raise ValueError("vs_tiletools.untile: Overlap must be smaller than tile size.")
+        if overlap_width * 2 > tile_width or overlap_height * 2 > tile_height:
+            raise ValueError("vs_tiletools.untile: Overlap can not be larger than half the tile size.")
 
         orig_width  = int(full_width)
         orig_height = int(full_height)
@@ -993,8 +993,6 @@ def untile(clip: vs.VideoNode, fade: bool = False, full_width: int | None = None
         # strides
         stride_x = tile_width  - overlap_width
         stride_y = tile_height - overlap_height
-        if stride_x <= 0 or stride_y <= 0:
-            raise ValueError("vs_tiletools.untile: Overlap must be smaller than tile size.")
 
         # grid size
         tiles_x = 1 + (0 if orig_width  <= tile_width  else (orig_width  - tile_width  + stride_x - 1) // stride_x)
@@ -1021,6 +1019,11 @@ def untile(clip: vs.VideoNode, fade: bool = False, full_width: int | None = None
         orig_frame_h   = int(cfg["orig_h"])
         discard        = bool(cfg.get("discard", False))
 
+        if orig_overlap_w < 0 or orig_overlap_h < 0:
+            raise ValueError("vs_tiletools.untile: Overlap can not be negative.")
+        if orig_overlap_w * 2 > orig_tile_w or orig_overlap_h * 2 > orig_tile_h:
+            raise ValueError("vs_tiletools.untile: Overlap can not be larger than half the tile size.")
+
         # compute scales in case the tiles were resized after tiling
         scale_x = tile_width  / orig_tile_w
         scale_y = tile_height / orig_tile_h
@@ -1041,25 +1044,27 @@ def untile(clip: vs.VideoNode, fade: bool = False, full_width: int | None = None
         if sub_h > 1:
             overlap_height -= overlap_height % sub_h
 
-        # keep overlaps within valid range to ensure positive strides
-        overlap_width  = max(0, min(overlap_width,  tile_width  - 1))
-        overlap_height = max(0, min(overlap_height, tile_height - 1))
+        # keep rounded overlaps within half the tile size and aligned to subsampling
+        overlap_width  = min(overlap_width,  tile_width  // (2 * sub_w) * sub_w)
+        overlap_height = min(overlap_height, tile_height // (2 * sub_h) * sub_h)
 
         # strides
         stride_x = tile_width  - overlap_width
         stride_y = tile_height - overlap_height
 
-        # derive grid size
+        # derive the grid from the original dimensions so resize rounding cannot change the tile count
+        orig_stride_x = orig_tile_w - orig_overlap_w
+        orig_stride_y = orig_tile_h - orig_overlap_h
         if discard:
-            if orig_width < tile_width or orig_height < tile_height:
+            if orig_frame_w < orig_tile_w or orig_frame_h < orig_tile_h:
                 raise ValueError("vs_tiletools.untile: Frame size is smaller than a single tile.")
-            tiles_x = 1 + (orig_width  - tile_width)  // stride_x
-            tiles_y = 1 + (orig_height - tile_height) // stride_y
+            tiles_x = 1 + (orig_frame_w - orig_tile_w) // orig_stride_x
+            tiles_y = 1 + (orig_frame_h - orig_tile_h) // orig_stride_y
             pad_r   = 0
             pad_b   = 0
         else:
-            tiles_x          = 1 + (0 if orig_width  <= tile_width  else (orig_width  - tile_width  + stride_x - 1) // stride_x)
-            tiles_y          = 1 + (0 if orig_height <= tile_height else (orig_height - tile_height + stride_y - 1) // stride_y)
+            tiles_x          = 1 + max(0, (orig_frame_w - orig_tile_w + orig_stride_x - 1) // orig_stride_x)
+            tiles_y          = 1 + max(0, (orig_frame_h - orig_tile_h + orig_stride_y - 1) // orig_stride_y)
             assembled_width  = tile_width  + (tiles_x - 1) * stride_x
             assembled_height = tile_height + (tiles_y - 1) * stride_y
             pad_r            = max(0, assembled_width  - orig_width)
@@ -1110,43 +1115,46 @@ def untile(clip: vs.VideoNode, fade: bool = False, full_width: int | None = None
     def _mask_horizontal(h):
         if overlap_width <= 0:
             return None
-        black = core.std.BlankClip(clip=clip, format=mask_format.id, width=1, height=1, color=[0], keep=True)
-        white = core.std.BlankClip(clip=clip, format=mask_format.id, width=1, height=1, color=[mask_peak], keep=True)
+        black = core.std.BlankClip(clip=clip, format=mask_format.id, width=1, height=1, length=1, color=[0], keep=True)
+        white = core.std.BlankClip(clip=clip, format=mask_format.id, width=1, height=1, length=1, color=[mask_peak], keep=True)
         gradient = core.std.StackHorizontal([black, white])
         return core.resize.Bilinear(gradient, width=overlap_width, height=h, src_left=0.5, src_width=1.0, src_top=0.0,  src_height=1.0)
 
     def _mask_vertical(w):
         if overlap_height <= 0:
             return None
-        black = core.std.BlankClip(clip=clip, format=mask_format.id, width=1, height=1, color=[0], keep=True)
-        white = core.std.BlankClip(clip=clip, format=mask_format.id, width=1, height=1, color=[mask_peak], keep=True)
+        black = core.std.BlankClip(clip=clip, format=mask_format.id, width=1, height=1, length=1, color=[0], keep=True)
+        white = core.std.BlankClip(clip=clip, format=mask_format.id, width=1, height=1, length=1, color=[mask_peak], keep=True)
         gradient = core.std.StackVertical([black, white])
         return core.resize.Bilinear(gradient, width=w, height=overlap_height, src_top=0.5,  src_height=1.0, src_left=0.0, src_width=1.0)
+
+    # share the same gradients across all seams
+    horizontal_mask = _mask_horizontal(tile_height) if fade and overlap_width > 0 and tiles_x > 1 else None
+    assembled_width = tile_width + (tiles_x - 1) * (tile_width - overlap_width)
+    vertical_mask   = _mask_vertical(assembled_width) if fade and overlap_height > 0 and tiles_y > 1 else None
 
     # do fading
     def _fade_horizontal(left, right):
         # fade two tiles horizontally
         if overlap_width <= 0:
-            return core.std.StackHorizontal([left, right])
-        keep_left      = core.std.Crop(left,  right=overlap_width)
+            return [left, right]
+        keep_left      = core.std.Crop(left,  right=overlap_width) if left.width > overlap_width else None
         keep_right     = core.std.Crop(right, left=overlap_width)
         overlap_left   = core.std.Crop(left,  left=left.width - overlap_width)
         overlap_right  = core.std.Crop(right, right=right.width - overlap_width)
-        mask           = _mask_horizontal(left.height)
-        overlap        = _maskedmerge(overlap_left, overlap_right, mask)
-        return core.std.StackHorizontal([keep_left, overlap, keep_right])
+        overlap        = _maskedmerge(overlap_left, overlap_right, horizontal_mask)
+        return [keep_left, overlap, keep_right] if keep_left is not None else [overlap, keep_right]
 
     def _fade_vertical(top, bottom):
         # fade two rows vertically
         if overlap_height <= 0:
-            return core.std.StackVertical([top, bottom])
-        keep_top       = core.std.Crop(top,    bottom=overlap_height)
+            return [top, bottom]
+        keep_top       = core.std.Crop(top,    bottom=overlap_height) if top.height > overlap_height else None
         keep_bottom    = core.std.Crop(bottom, top=overlap_height)
         overlap_top    = core.std.Crop(top,    top=top.height - overlap_height)
         overlap_bottom = core.std.Crop(bottom, bottom=bottom.height - overlap_height)
-        mask           = _mask_vertical(top.width)
-        overlap        = _maskedmerge(overlap_top, overlap_bottom, mask)
-        return core.std.StackVertical([keep_top, overlap, keep_bottom])
+        overlap        = _maskedmerge(overlap_top, overlap_bottom, vertical_mask)
+        return [keep_top, overlap, keep_bottom] if keep_top is not None else [overlap, keep_bottom]
 
     if not fade:
         # crop half overlaps and stack
@@ -1160,14 +1168,16 @@ def untile(clip: vs.VideoNode, fade: bool = False, full_width: int | None = None
         # fade horizontally across each row
         rows = []
         for j in range(tiles_y):
-            row = parts[j * tiles_x + 0]
+            row_parts = [parts[j * tiles_x + 0]]
             for i in range(1, tiles_x):
-                row = _fade_horizontal(row, parts[j * tiles_x + i])
+                row_parts.extend(_fade_horizontal(row_parts.pop(), parts[j * tiles_x + i]))
+            row = row_parts[0] if len(row_parts) == 1 else core.std.StackHorizontal(row_parts)
             rows.append(row)
         # fade vertically across the rows
-        full = rows[0]
+        full_parts = [rows[0]]
         for j in range(1, tiles_y):
-            full = _fade_vertical(full, rows[j])
+            full_parts.extend(_fade_vertical(full_parts.pop(), rows[j]))
+        full = full_parts[0] if len(full_parts) == 1 else core.std.StackVertical(full_parts)
 
     # remove padding if needed
     if pad_r or pad_b:
