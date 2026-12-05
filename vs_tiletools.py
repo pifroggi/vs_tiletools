@@ -13,11 +13,16 @@ cv_modes    = {"telea", "ns", "fsr"}
 markdup_reg = {}
 markdup_id  = 1
 
-def _expr(clips, expr, format=None):
+def _basic_expr(clips, expr, format=None):
+    # backend for basic exprs supported by std.Expr
     if hasattr(core, "akarin"):
         return core.akarin.Expr(clips, expr, format=format)
     else:
         return core.std.Expr(clips, expr, format=format)
+
+def _advanced_expr(clips, expr, format=None):
+    # backend for advanced exprs not possible with std.Expr
+    return core.akarin.Expr(clips, expr, format=format)
 
 def _check_modulus(value, subsampling, parameter, function_name, clip_format):
     if subsampling > 1 and value % subsampling != 0:
@@ -80,7 +85,7 @@ def _maskedmerge(clipa, clipb, mask):
                 mask = core.std.ShufflePlanes([mask, mask_sub, mask_sub], planes=[0, 0, 0], colorfamily=clipa_format.color_family)
             else:
                 mask = core.std.ShufflePlanes(mask, planes=[0] * clipa_format.num_planes, colorfamily=clipa_format.color_family)
-        return _expr([clipa, clipb, mask], expr=["x 1 z - * y z * +"])
+        return _basic_expr([clipa, clipb, mask], expr=["x 1 z - * y z * +"])
     return core.std.MaskedMerge(clipa, clipb, mask, first_plane=True)
 
 def _wrap(clip, left=0, right=0, top=0, bottom=0, region="pad"):
@@ -1302,7 +1307,7 @@ def crossfade(clipa: vs.VideoNode, clipb: vs.VideoNode, length: int = 10) -> vs.
     b_head = clipb[:length]
 
     # calculate weights before multiplying pixels to avoid overflow on large float values
-    fade = core.akarin.Expr([a_tail, b_head], f"N 1 + {length + 1} / w! x 1 w@ - * y w@ * +")
+    fade = _advanced_expr([a_tail, b_head], f"N 1 + {length + 1} / w! x 1 w@ - * y w@ * +")
 
     # reassemble
     parts = []
